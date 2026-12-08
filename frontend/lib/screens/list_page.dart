@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+import '../api.dart';
 import '../state.dart';
 import '../models/monthly_list.dart';
 import '../widgets/add_item_dialog.dart';
@@ -22,6 +23,113 @@ class ListPage extends StatelessWidget {
         context,
       ).showSnackBar(const SnackBar(content: Text('Item adicionado.')));
     }
+  }
+
+  Future<void> _copyPreviousItems(BuildContext context, AppState state) async {
+    try {
+      await state.copyPreviousListItems();
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Itens copiados para este mês.')),
+        );
+      }
+    } on ApiException catch (error) {
+      if (!context.mounted) return;
+      final message =
+          error.status == 409 && error.errorCode == 'lista_nao_vazia'
+          ? 'A lista do mês já recebeu itens. Revise a lista antes de tentar novamente.'
+          : error.status == 404
+          ? 'A lista de origem não está disponível nesta casa. Atualize e tente novamente.'
+          : error.status == 422
+          ? 'A lista de origem mudou. Atualize e tente novamente.'
+          : error.message;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Não foi possível copiar os itens. Tente novamente.'),
+          ),
+        );
+      }
+    }
+  }
+
+  Widget _copyPreviousCard(BuildContext context, AppState state) {
+    final source = state.copySource;
+    final sourceLabel = source == null
+        ? null
+        : '${source.label.split(' de ').first.toLowerCase()}/${source.year}';
+    final destinationHasItems = state.items.isNotEmpty;
+    final destinationDisabledReason = destinationHasItems
+        ? 'A cópia só fica disponível quando a lista deste mês está vazia.'
+        : state.itemsError != null
+        ? 'Não foi possível confirmar se a lista está vazia. Atualize os itens.'
+        : state.itemsLoading
+        ? 'Aguarde o carregamento dos itens para confirmar que a lista está vazia.'
+        : null;
+    final message = state.copySourceLoading
+        ? 'Verificando a última lista com itens…'
+        : state.copySourceError ??
+              (source == null
+                  ? 'Não há uma lista anterior com itens para copiar.'
+                  : 'Copiando de $sourceLabel');
+    final canCopy =
+        source != null &&
+        state.copySourceError == null &&
+        !state.copySourceLoading &&
+        !destinationHasItems &&
+        !state.itemsLoading &&
+        state.itemsError == null &&
+        !state.copyingItems;
+
+    return Card(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(message, style: Theme.of(context).textTheme.bodyMedium),
+            if (destinationDisabledReason != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                destinationDisabledReason,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+            if (state.copySourceError != null) ...[
+              const SizedBox(height: 4),
+              TextButton.icon(
+                onPressed: state.copySourceLoading
+                    ? null
+                    : state.loadCopySource,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Tentar verificar novamente'),
+              ),
+            ],
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              onPressed: canCopy
+                  ? () => _copyPreviousItems(context, state)
+                  : null,
+              icon: state.copyingItems
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.content_copy),
+              label: Text(
+                state.copyingItems ? 'Copiando…' : 'Copiar itens para este mês',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _body(BuildContext context, AppState state) {
@@ -112,6 +220,7 @@ class ListPage extends StatelessWidget {
               ),
             ),
           ),
+        if (!state.activeList!.isClosed) _copyPreviousCard(context, state),
         Expanded(child: ItemListView()),
       ],
     );

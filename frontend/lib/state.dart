@@ -13,6 +13,10 @@ class AppState extends ChangeNotifier {
   House? activeHouse;
   List<MonthlyList> monthlyLists = [];
   MonthlyList? activeList;
+  MonthlyList? copySource;
+  bool copySourceLoading = false;
+  String? copySourceError;
+  bool copyingItems = false;
   bool listsLoading = false;
   String? listsError;
   List<Item> items = [];
@@ -126,6 +130,10 @@ class AppState extends ChangeNotifier {
     activeHouse = null;
     monthlyLists = [];
     activeList = null;
+    copySource = null;
+    copySourceLoading = false;
+    copySourceError = null;
+    copyingItems = false;
     listsLoading = false;
     listsError = null;
     _requestedHouse = null;
@@ -187,6 +195,9 @@ class AppState extends ChangeNotifier {
     activeHouse = null;
     monthlyLists = [];
     activeList = null;
+    copySource = null;
+    copySourceLoading = false;
+    copySourceError = null;
     listsLoading = true;
     listsError = null;
     items = [];
@@ -252,6 +263,9 @@ class AppState extends ChangeNotifier {
       }
       monthlyLists = loadedLists;
       activeList = monthlyLists.isEmpty ? null : monthlyLists.first;
+      copySource = null;
+      copySourceError = null;
+      copySourceLoading = activeList?.isClosed == false;
       listsLoading = false;
       if (activeList != null) {
         await _loadItemsPage(
@@ -260,6 +274,7 @@ class AppState extends ChangeNotifier {
           cursor: null,
           firstPage: true,
         );
+        await loadCopySource();
       } else {
         items = [];
         itemsLoading = false;
@@ -283,6 +298,9 @@ class AppState extends ChangeNotifier {
     if (!monthlyLists.any((candidate) => candidate.id == list.id)) return;
     final generation = ++_itemsGeneration;
     activeList = list;
+    copySource = null;
+    copySourceError = null;
+    copySourceLoading = !list.isClosed;
     items = [];
     hasMoreItems = false;
     nextItemsCursor = null;
@@ -290,6 +308,127 @@ class AppState extends ChangeNotifier {
     _usedCursors.clear();
     notifyListeners();
     await _loadItemsPage(generation, list.id, cursor: null, firstPage: true);
+    await loadCopySource();
+  }
+
+  Future<void> loadCopySource() async {
+    final destination = activeList;
+    final houseId = activeHouse?.id;
+    if (destination == null || houseId == null || destination.isClosed) {
+      copySource = null;
+      copySourceError = null;
+      copySourceLoading = false;
+      notifyListeners();
+      return;
+    }
+
+    final generation = _itemsGeneration;
+    copySource = null;
+    copySourceError = null;
+    copySourceLoading = true;
+    notifyListeners();
+    try {
+      final candidates =
+          monthlyLists.where((list) {
+            return list.year < destination.year ||
+                (list.year == destination.year &&
+                    list.month < destination.month);
+          }).toList()..sort((left, right) {
+            final yearOrder = right.year.compareTo(left.year);
+            return yearOrder != 0
+                ? yearOrder
+                : right.month.compareTo(left.month);
+          });
+
+      for (final candidate in candidates) {
+        final response = await api.request(
+          'GET',
+          '/v1/listas/${candidate.id}/itens',
+          houseId: houseId,
+        );
+        if (generation != _itemsGeneration ||
+            activeList?.id != destination.id) {
+          return;
+        }
+        if (response is! Map<String, dynamic> || response['data'] is! List) {
+          throw const FormatException('Resposta da lista de origem inválida.');
+        }
+        if ((response['data'] as List).isNotEmpty) {
+          copySource = candidate;
+          break;
+        }
+      }
+    } catch (exception) {
+      if (generation != _itemsGeneration || activeList?.id != destination.id) {
+        return;
+      }
+      if (exception is ApiException && exception.status == 401) {
+        await clearSession();
+        return;
+      }
+      copySourceError =
+          'Não foi possível verificar a lista de origem. Tente novamente.';
+    } finally {
+      if (generation == _itemsGeneration && activeList?.id == destination.id) {
+        copySourceLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> copyPreviousListItems() async {
+    final destination = activeList;
+    final source = copySource;
+    final houseId = activeHouse?.id;
+    if (destination == null || houseId == null) {
+      throw ApiException(404, 'Casa ou lista atual indisponível.');
+    }
+    if (destination.isClosed) {
+      throw ApiException(
+        409,
+        'Esta lista está fechada.',
+        'conflict',
+        'lista_fechada',
+      );
+    }
+    if (copySourceLoading || copySourceError != null || source == null) {
+      throw ApiException(409, 'Não foi possível verificar a lista de origem.');
+    }
+    if (itemsLoading || itemsError != null) {
+      throw ApiException(
+        0,
+        'Não foi possível confirmar se a lista de destino está vazia. Atualize e tente novamente.',
+      );
+    }
+    if (items.isNotEmpty) {
+      throw ApiException(
+        409,
+        'A lista de destino já possui itens.',
+        'conflict',
+        'lista_nao_vazia',
+      );
+    }
+    if (copyingItems) return;
+
+    copyingItems = true;
+    notifyListeners();
+    try {
+      await api.request(
+        'POST',
+        '/v1/listas/${destination.id}/copiar-de/${source.id}',
+        houseId: houseId,
+      );
+      await refreshItems();
+    } on ApiException catch (exception) {
+      if (exception.status == 401) await clearSession();
+      if (exception.status == 409 && exception.errorCode == 'lista_nao_vazia') {
+        await refreshItems();
+      }
+      rethrow;
+    } finally {
+      copyingItems = false;
+      notifyListeners();
+    }
   }
 
   Future<void> refreshItems({bool silent = false}) async {

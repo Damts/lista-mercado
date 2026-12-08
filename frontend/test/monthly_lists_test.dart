@@ -245,4 +245,243 @@ void main() {
     expect(find.text('Novembro de 2026'), findsOneWidget);
     expect(find.text('Sua lista está vazia'), findsOneWidget);
   });
+
+  testWidgets('copia da última lista anterior com itens mesmo com mês vazio', (
+    tester,
+  ) async {
+    var currentReads = 0;
+    String? copyPath;
+    final sourceReads = <int>[];
+    final client = MockClient((request) async {
+      if (request.url.path == '/api/v1/casas/7') {
+        return _json({
+          'data': {'id': 7, 'nome': 'Casa'},
+        });
+      }
+      expect(request.headers['x-casa-id'], '7');
+      if (request.url.path == '/api/v1/casas/7/listas') {
+        return _json({
+          'data': [
+            _list(id: 10, year: 2026, month: 11),
+            _list(id: 9, year: 2026, month: 10, closedAt: '2026-11-01'),
+            _list(id: 8, year: 2026, month: 8, closedAt: '2026-09-01'),
+            _list(id: 7, year: 2026, month: 7, closedAt: '2026-08-01'),
+          ],
+        });
+      }
+      if (request.url.path == '/api/v1/listas/10/itens') {
+        currentReads++;
+        return _json(
+          _page(currentReads == 1 ? [] : [_item(101, 'Arroz copiado')]),
+        );
+      }
+      if (request.url.path.startsWith('/api/v1/listas/') &&
+          request.url.path.endsWith('/itens')) {
+        final listId = int.parse(request.url.path.split('/')[4]);
+        sourceReads.add(listId);
+        return _json(_page(listId == 8 ? [_item(80, 'Arroz origem')] : []));
+      }
+      if (request.method == 'POST') {
+        copyPath = request.url.path;
+        expect(request.body, '{}');
+        return http.Response('', 204);
+      }
+      return _json({'message': 'Não encontrado'}, status: 404);
+    });
+    final state = await _state(client);
+    await state.selectHouse(House(id: 7, name: 'Casa'));
+    await tester.pumpWidget(_wrap(state));
+    await tester.pumpAndSettle();
+
+    expect(state.activeList?.id, 10);
+    expect(state.copySource?.id, 8);
+    expect(state.copySourceError, isNull);
+    expect(find.text('Copiando de agosto/2026'), findsOneWidget);
+    expect(sourceReads, [9, 8]);
+    await tester.tap(find.text('Copiar itens para este mês'));
+    await tester.pumpAndSettle();
+
+    expect(copyPath, '/api/v1/listas/10/copiar-de/8');
+    expect(find.text('Arroz copiado'), findsOneWidget);
+  });
+
+  testWidgets('sem origem, botão desabilitado e motivo visível', (
+    tester,
+  ) async {
+    var copyRequests = 0;
+    final client = MockClient((request) async {
+      if (request.url.path == '/api/v1/casas/7') {
+        return _json({
+          'data': {'id': 7, 'nome': 'Casa'},
+        });
+      }
+      expect(request.headers['x-casa-id'], '7');
+      if (request.url.path == '/api/v1/casas/7/listas') {
+        return _json({
+          'data': [_list(id: 10, year: 2026, month: 11)],
+        });
+      }
+      if (request.url.path == '/api/v1/listas/10/itens') {
+        return _json(_page([]));
+      }
+      if (request.method == 'POST') copyRequests++;
+      return _json({'message': 'Não encontrado'}, status: 404);
+    });
+    final state = await _state(client);
+    await state.selectHouse(House(id: 7, name: 'Casa'));
+    await tester.pumpWidget(_wrap(state));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('Não há uma lista anterior com itens para copiar.'),
+      findsOneWidget,
+    );
+    final button = tester.widget<FilledButton>(
+      find.widgetWithText(FilledButton, 'Copiar itens para este mês'),
+    );
+    expect(button.onPressed, isNull);
+    expect(copyRequests, 0);
+  });
+
+  testWidgets('destino com itens deixa cópia indisponível', (tester) async {
+    var copyRequests = 0;
+    final client = MockClient((request) async {
+      if (request.url.path == '/api/v1/casas/7') {
+        return _json({
+          'data': {'id': 7, 'nome': 'Casa'},
+        });
+      }
+      expect(request.headers['x-casa-id'], '7');
+      if (request.url.path == '/api/v1/casas/7/listas') {
+        return _json({
+          'data': [
+            _list(id: 10, year: 2026, month: 11),
+            _list(id: 8, year: 2026, month: 8, closedAt: '2026-09-01'),
+          ],
+        });
+      }
+      if (request.url.path == '/api/v1/listas/10/itens') {
+        return _json(_page([_item(100, 'Feijão')]));
+      }
+      if (request.url.path == '/api/v1/listas/8/itens') {
+        return _json(_page([_item(80, 'Arroz antigo')]));
+      }
+      if (request.method == 'POST') copyRequests++;
+      return _json({'message': 'Não encontrado'}, status: 404);
+    });
+    final state = await _state(client);
+    await state.selectHouse(House(id: 7, name: 'Casa'));
+    await tester.pumpWidget(_wrap(state));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text(
+        'A cópia só fica disponível quando a lista deste mês está vazia.',
+      ),
+      findsOneWidget,
+    );
+    final button = tester.widget<FilledButton>(
+      find.widgetWithText(FilledButton, 'Copiar itens para este mês'),
+    );
+    expect(button.onPressed, isNull);
+    expect(copyRequests, 0);
+  });
+
+  testWidgets('409 de destino não vazio recarrega e mostra feedback', (
+    tester,
+  ) async {
+    var currentReads = 0;
+    final client = MockClient((request) async {
+      if (request.url.path == '/api/v1/casas/7') {
+        return _json({
+          'data': {'id': 7, 'nome': 'Casa'},
+        });
+      }
+      expect(request.headers['x-casa-id'], '7');
+      if (request.url.path == '/api/v1/casas/7/listas') {
+        return _json({
+          'data': [
+            _list(id: 10, year: 2026, month: 11),
+            _list(id: 8, year: 2026, month: 8, closedAt: '2026-09-01'),
+          ],
+        });
+      }
+      if (request.url.path == '/api/v1/listas/10/itens') {
+        currentReads++;
+        return _json(
+          _page(currentReads == 1 ? [] : [_item(101, 'Feijão adicionado')]),
+        );
+      }
+      if (request.url.path == '/api/v1/listas/8/itens') {
+        return _json(_page([_item(80, 'Arroz antigo')]));
+      }
+      if (request.method == 'POST') {
+        return _json({
+          'message': 'A lista de destino já possui itens.',
+          'type': 'conflict',
+          'error_code': 'lista_nao_vazia',
+        }, status: 409);
+      }
+      return _json({'message': 'Não encontrado'}, status: 404);
+    });
+    final state = await _state(client);
+    await state.selectHouse(House(id: 7, name: 'Casa'));
+    await tester.pumpWidget(_wrap(state));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Copiar itens para este mês'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Feijão adicionado'), findsOneWidget);
+    expect(
+      find.textContaining('A lista do mês já recebeu itens'),
+      findsOneWidget,
+    );
+    expect(currentReads, 2);
+  });
+
+  testWidgets('erro ao verificar origem oferece retry', (tester) async {
+    var sourceReads = 0;
+    final client = MockClient((request) async {
+      if (request.url.path == '/api/v1/casas/7') {
+        return _json({
+          'data': {'id': 7, 'nome': 'Casa'},
+        });
+      }
+      expect(request.headers['x-casa-id'], '7');
+      if (request.url.path == '/api/v1/casas/7/listas') {
+        return _json({
+          'data': [
+            _list(id: 10, year: 2026, month: 11),
+            _list(id: 8, year: 2026, month: 8, closedAt: '2026-09-01'),
+          ],
+        });
+      }
+      if (request.url.path == '/api/v1/listas/10/itens') {
+        return _json(_page([]));
+      }
+      if (request.url.path == '/api/v1/listas/8/itens') {
+        sourceReads++;
+        if (sourceReads == 1) {
+          return _json({'message': 'Indisponível'}, status: 503);
+        }
+        return _json(_page([_item(80, 'Arroz antigo')]));
+      }
+      return _json({'message': 'Não encontrado'}, status: 404);
+    });
+    final state = await _state(client);
+    await state.selectHouse(House(id: 7, name: 'Casa'));
+    await tester.pumpWidget(_wrap(state));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text(
+        'Não foi possível verificar a lista de origem. Tente novamente.',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Tentar verificar novamente'));
+    await tester.pumpAndSettle();
+    expect(find.text('Copiando de agosto/2026'), findsOneWidget);
+    expect(sourceReads, 2);
+  });
 }
